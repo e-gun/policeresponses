@@ -10,7 +10,7 @@ QUICKSTART
 e := echo.New()
 e.Use(policeresponses.PoliceRequestAndResponseV5)
 
-// Set config BEFORE starting keeper goroutines.
+// Set config BEFORE initialising the package.
 // GetConfig returns a snapshot; mutate it and pass to SetConfig.
 cfg := policeresponses.GetConfig()
 cfg.Emit = cfg.Emit.WithColors()            // immutable color toggle
@@ -22,8 +22,13 @@ cfg.AlwaysWhite = []string{ "127.0.0.1", "10.10.10.10" }
 
 policeresponses.SetConfig(cfg)
 
+// IPBlacklistKeeper initialises the blacklist store from config.
+// It is no longer a long-running goroutine — just call it once.
+policeresponses.IPBlacklistKeeper()
+
+// ResponseStatsKeeper is still a long-running background goroutine for logging.
 go policeresponses.ResponseStatsKeeper()
-go policeresponses.IPBlacklistKeeper()
+
 ...
 e.Logger.Fatal(e.Start(fmt.Sprintf("%s:%d", HostIP, HostPort)))
 

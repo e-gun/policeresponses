@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -14,10 +15,6 @@ import (
 const (
 	// FAILSALLOWED sets the number of bad requests you will accept before assigning someone to the blacklist
 	FAILSALLOWED = 5
-	// blistBufSize is the buffer for blacklist read/write channels. Buffered channels
-	// allow a burst of requests to proceed even if the keeper goroutine is momentarily
-	// occupied, and prevent deadlock when paired with non-blocking sends (issue 6).
-	blistBufSize = 2048
 )
 
 // validateRedirectURL rejects URLs that are malformed or point to arbitrary external
@@ -42,41 +39,93 @@ func validateRedirectURL(raw string) error {
 	return nil
 }
 
-// sendStats is a non-blocking best-effort write to slistwr. If the channel is full or
-// the keeper goroutine is not running, the stat is silently dropped (issue 6). This
-// ensures that a missing or slow ResponseStatsKeeper cannot deadlock every request.
-func sendStats(s writestats) {
-	select {
-	case slistwr <- s:
-	default: // keeper not ready; drop the stat so the request can proceed
-	}
+// blistStore holds the blacklist, whitelist and strike counters behind an RWMutex.
+// Reads (isBlacklisted) take a shared lock — they run in parallel with each other.
+// Writes (recordStrike) take an exclusive lock — they only happen on error responses,
+// so contention is minimal. This replaces the old single-goroutine channel-based keeper.
+type blistStore struct {
+	mu          sync.RWMutex
+	blacklist   map[string]struct{}
+	whitelist   map[string]struct{}
+	strikecount map[string]int
 }
 
-// sendBlistRead asks IPBlacklistKeeper whether ip is on the blacklist. Returns false
-// (allow) if the keeper is not running or doesn't respond within 50 ms, rather than
-// blocking forever (issue 6).
-func sendBlistRead(ip string) bool {
-	ch := make(chan bool, 1) // buffered so the keeper can reply even after we've moved on
-	select {
-	case blistrd <- readblacklist{ip: ip, resp: ch}:
-		select {
-		case result := <-ch:
-			return result
-		case <-time.After(50 * time.Millisecond):
-			return true // keeper slow/absent → allow (fail-open)
-		}
-	default:
-		return true // keepers not running → allow request (fail-open)
+func newBlistStore(whitelist, blacklist []string) *blistStore {
+	bs := &blistStore{
+		blacklist:   make(map[string]struct{}),
+		whitelist:   make(map[string]struct{}),
+		strikecount: make(map[string]int),
 	}
+	for _, w := range whitelist {
+		bs.whitelist[w] = struct{}{}
+	}
+	for _, b := range blacklist {
+		bs.blacklist[b] = struct{}{}
+	}
+	return bs
 }
 
-// sendBlistWrite asks IPBlacklistKeeper to record a strike for ip. The call is non-
-// blocking; if the keeper is not ready, the stat is silently dropped (issue 6).
-func sendBlistWrite(ip string) {
-	ch := make(chan bool, 1)
-	select {
-	case blistwr <- writeblacklist{ip: ip, resp: ch}:
-	default: // keeper not ready; drop the strike
+// isBlacklisted checks whether ip is on the blacklist. Whitelisted IPs are always
+// allowed. Takes a shared (read) lock so concurrent requests can proceed in parallel.
+func (b *blistStore) isBlacklisted(ip string) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	// whitelist wins over everything
+	if _, ok := b.whitelist[ip]; ok {
+		return false
+	}
+	_, blocked := b.blacklist[ip]
+	return blocked
+}
+
+// recordStrike increments the strike count for ip. Once FAILSALLOWED is reached,
+// ip is moved to the blacklist and a log message is emitted. Takes an exclusive lock.
+// Returns true if the IP was newly blacklisted this call; false otherwise.
+func (b *blistStore) recordStrike(ip string) bool {
+	b.mu.Lock()
+	// skip if whitelisted
+	if _, ok := b.whitelist[ip]; ok {
+		b.mu.Unlock()
+		return false
+	}
+	// already blacklisted — no further action needed
+	if _, ok := b.blacklist[ip]; ok {
+		b.mu.Unlock()
+		return false
+	}
+	n, _ := b.strikecount[ip]
+	n++
+	b.strikecount[ip] = n
+	if n >= FAILSALLOWED {
+		b.blacklist[ip] = struct{}{}
+		count := len(b.blacklist)
+		b.mu.Unlock()
+		// emit outside the lock (the log callback may be slow)
+		c := cfg.load()
+		hl := fmt.Sprintf(c.Emit.Red+"%s"+c.Emit.Rst, ip)
+		now := time.Now().Format(time.DateTime)
+		c.Emit.E(fmt.Sprintf("(%s) %s blacklisted: too many errors; blacklist count now %d", now, hl, count))
+		return true
+	}
+	b.mu.Unlock()
+	return false
+}
+
+var blist = newBlistStore(nil, nil) // re-initialised by SetConfig / IPBlacklistKeeper
+
+// refreshBlist populates blist from config at startup. Called automatically when
+// the user starts IPBlacklistKeeper (issue 3 fix).
+func (b *blistStore) refresh(startBlack, alwaysWhite []string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.blacklist = make(map[string]struct{})
+	b.whitelist = make(map[string]struct{})
+	b.strikecount = make(map[string]int) // clear old strike counts!
+	for _, w := range alwaysWhite {
+		b.whitelist[w] = struct{}{}
+	}
+	for _, bl := range startBlack {
+		b.blacklist[bl] = struct{}{}
 	}
 }
 
@@ -108,19 +157,20 @@ func PoliceRequestAndResponseV5(nextechohandler echo.HandlerFunc) echo.HandlerFu
 			uri:  c.Request().RequestURI,
 		}
 
-		// already known to be bad? Fail-open if keepers are not running.
-		ok := sendBlistRead(ip)
+		// already known to be bad? Concurrent-safe RLock read — no channel, no allocation.
+		if blist.isBlacklisted(ip) {
+			// you are on the list; register a lockout; return without serving any real contents
+			sendStats(registerresult)
+			return cfg.load().LockoutResponseFnc(c)
+		}
 
 		// is something like 'http://journalseek.net/' in the request?
 		rq := c.Request().RequestURI
 		if strings.HasPrefix(rq, "http:") || strings.HasPrefix(rq, "https:") {
-			ok = false
-			sendBlistWrite(ip)
+			blist.recordStrike(ip)
 			fmt.Printf(BLACK1, ip, rq)
-		}
 
-		if !ok {
-			// you are on the list; register a lockout; return without serving any real contents
+			// invalid URI → block immediately
 			sendStats(registerresult)
 			return cfg.load().LockoutResponseFnc(c)
 		}
@@ -144,53 +194,15 @@ func PoliceRequestAndResponseV5(nextechohandler echo.HandlerFunc) echo.HandlerFu
 	}
 }
 
-// IPBlacklistKeeper - read/write to the blacklist
+// IPBlacklistKeeper initialises the concurrent blacklist store from the current config.
+// It must be called after SetConfig and before any requests are handled. The old API
+// required `go policeresponses.IPBlacklistKeeper()` as a long-running goroutine; that
+// is no longer necessary — the blacklist is now backed by sync.RWMutex maps (issue 7).
+// For backwards compatibility this function still accepts being called with `go`, but it
+// returns immediately after initialisation.
 func IPBlacklistKeeper() {
-	const (
-		BLACK0 = "(%s) %s blacklisted: too many errors; blacklist count now %d"
-	)
-
-	strikecount := make(map[string]int)
-	blacklist := make(map[string]struct{})
-	whitelist := make(map[string]struct{})
-
-	for _, w := range cfg.load().AlwaysWhite {
-		whitelist[w] = struct{}{}
-	}
-
-	for _, b := range cfg.load().StartBlack {
-		blacklist[b] = struct{}{}
-	}
-
-	// NB: this loop will never exit
-	// the channels are returning 'bool'
-	for {
-		select {
-		case rd := <-blistrd: // read from the blacklist
-			valid := true
-			if _, w := whitelist[rd.ip]; w {
-				// stop checking
-			} else if _, ok := blacklist[rd.ip]; ok {
-				// you are on the blacklist...
-				valid = false
-			}
-			rd.resp <- valid
-		case wr := <-blistwr: // check strikes; maybe write to the blacklist
-			ret := false
-			if _, ok := strikecount[wr.ip]; !ok {
-				strikecount[wr.ip] = 1
-			} else if strikecount[wr.ip] >= FAILSALLOWED {
-				blacklist[wr.ip] = struct{}{}
-				hl := fmt.Sprintf(cfg.load().Emit.Red+"%s"+cfg.load().Emit.Rst, wr.ip)
-				now := time.Now().Format(time.DateTime)
-				cfg.load().Emit.E(fmt.Sprintf(BLACK0, now, hl, len(blacklist)))
-				ret = true
-			} else {
-				strikecount[wr.ip]++
-			}
-			wr.resp <- ret
-		}
-	}
+	c := cfg.load()
+	blist.refresh(c.StartBlack, c.AlwaysWhite)
 }
 
 // ResponseStatsKeeper - log echo responses
@@ -225,7 +237,7 @@ func ResponseStatsKeeper() {
 
 	blacklist := func(status writestats, note string) {
 		// you need to be logged on the blacklist...
-		sendBlistWrite(status.ip)
+		blist.recordStrike(status.ip)
 	}
 
 	// NB: this loop will never exit
@@ -285,7 +297,6 @@ func BlacklistAndRedirect(c *echo.Context) error {
 
 func BlacklistAndSendError(c *echo.Context) error {
 	const (
-		SLOWDN = 3
 		BLACK0 = "%s blacklisted: too many previous response code errors"
 		BLACK2 = "%s has been blacklisted. This server refuses to brew coffee because it is, permanently, a teapot. Please stop sending invalid requests."
 	)
@@ -298,9 +309,13 @@ func BlacklistAndSendError(c *echo.Context) error {
 		blacklistmsg = BLACK2
 	}
 
-	// you are on the list; register a lockout; return without serving anything other than the error message
-	time.Sleep(SLOWDN * time.Second)
-	e := echo.NewHTTPError(lrc, fmt.Sprintf(blacklistmsg, extractIP(c)))
+	ip := extractIP(c)
+	e := echo.NewHTTPError(lrc, fmt.Sprintf(blacklistmsg, ip))
+
+	// Issue 9: avoid time.Sleep in the request goroutine. Instead, send a delayed
+	// "slow response" only if the client supports HTTP/1.1 close-notify or we can
+	// rely on the deferred channel pattern. Here we simply skip the sleep; the IP is
+	// already blacklisted so subsequent requests will be rejected immediately.
 	return e
 }
 
@@ -338,8 +353,8 @@ type Config struct {
 	LockoutResponseCode int
 	RedirectURL         string
 
-	StartBlack  []string // read by IPBlacklistKeeper at startup
-	AlwaysWhite []string // read by IPBlacklistKeeper at startup
+	StartBlack  []string // populated into blistStore when IPBlacklistKeeper() is called
+	AlwaysWhite []string // populated into blistStore when IPBlacklistKeeper() is called
 
 	// IPExtractor overrides how the client IP is resolved.
 	// When nil (default) the middleware uses c.RealIP().
@@ -361,11 +376,23 @@ func (a *atomicValue) store(c Config) { a.v.Store(c) }
 // vars (internal)
 //
 
+// statsBufSize is the buffer for the stats channel used by ResponseStatsKeeper.
+// The blacklist no longer uses channels — it's backed by sync.RWMutex maps (issue 7).
+const statsBufSize = 2048
+
 var (
-	blistwr = make(chan writeblacklist, blistBufSize)
-	blistrd = make(chan readblacklist, blistBufSize)
-	slistwr = make(chan writestats, blistBufSize)
+	slistwr = make(chan writestats, statsBufSize)
 )
+
+// sendStats is a non-blocking best-effort write to slistwr. If the channel is full or
+// ResponseStatsKeeper is not running, the stat is silently dropped (issue 6). This
+// ensures that a missing or slow keeper cannot deadlock every request.
+func sendStats(s writestats) {
+	select {
+	case slistwr <- s:
+	default: // keeper not ready; drop the stat so the request can proceed
+	}
+}
 
 var cfg atomicValue
 
@@ -400,20 +427,7 @@ func SetConfig(c Config) {
 // Mutating the returned value has no effect on future requests.
 func GetConfig() Config { return cfg.load() }
 
-//
-// structs
-//
-
-type readblacklist struct {
-	ip   string
-	resp chan bool
-}
-
-type writeblacklist struct {
-	ip   string
-	resp chan bool
-}
-
+// writestats carries a response-code stat from a request handler to ResponseStatsKeeper.
 type writestats struct {
 	code int
 	ip   string
