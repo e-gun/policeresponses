@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/labstack/echo/v5"
@@ -14,12 +15,16 @@ const (
 	FAILSALLOWED = 5
 )
 
-var (
-	LockoutResponseFnc = BlacklistAndRedirect
-	// LockoutResponseCode - do people got a 403 or a 418?
-	LockoutResponseCode = 418
-	RedirectURL         = "https://127.0.0.1"
-)
+// extractIP resolves the client IP from the request. Uses a custom IPExtractor if set,
+// otherwise falls back to c.RealIP(). The config is loaded once per request, so all
+// blacklist checks within a single request see the same IP.
+func extractIP(c *echo.Context) string {
+	fn := cfg.load().IPExtractor
+	if fn != nil {
+		return fn(c)
+	}
+	return c.RealIP()
+}
 
 // PoliceRequestAndResponseV5 - echo v5; track Response code counts + block repeat 404 offenders; this is custom middleware for an *echo.Echo
 func PoliceRequestAndResponseV5(nextechohandler echo.HandlerFunc) echo.HandlerFunc {
@@ -29,15 +34,17 @@ func PoliceRequestAndResponseV5(nextechohandler echo.HandlerFunc) echo.HandlerFu
 	)
 
 	return func(c *echo.Context) error {
+		ip := extractIP(c)
+
 		// presumed guilty; need to prove innocence
 		registerresult := writestats{
-			code: LockoutResponseCode,
-			ip:   c.RealIP(),
+			code: cfg.load().LockoutResponseCode,
+			ip:   ip,
 			uri:  c.Request().RequestURI,
 		}
 
 		// already known to be bad?
-		checkblacklist := readblacklist{ip: c.RealIP(), resp: make(chan bool)}
+		checkblacklist := readblacklist{ip: ip, resp: make(chan bool)}
 		blistrd <- checkblacklist
 		ok := <-checkblacklist.resp
 
@@ -45,18 +52,18 @@ func PoliceRequestAndResponseV5(nextechohandler echo.HandlerFunc) echo.HandlerFu
 		rq := c.Request().RequestURI
 		if strings.HasPrefix(rq, "http:") || strings.HasPrefix(rq, "https:") {
 			ok = false
-			addtoblacklist := writeblacklist{ip: c.RealIP(), resp: make(chan bool)}
+			addtoblacklist := writeblacklist{ip: ip, resp: make(chan bool)}
 			blistwr <- addtoblacklist
 			white := <-addtoblacklist.resp
 			if !white {
-				fmt.Printf(BLACK1, c.RealIP(), rq)
+				fmt.Printf(BLACK1, ip, rq)
 			}
 		}
 
 		if !ok {
 			// you are on the list; register a lockout; return without serving any real contents
 			slistwr <- registerresult
-			return LockoutResponseFnc(c)
+			return cfg.load().LockoutResponseFnc(c)
 		}
 
 		// so, not on the list, but what is the response code that we need to log...
@@ -88,11 +95,11 @@ func IPBlacklistKeeper() {
 	blacklist := make(map[string]struct{})
 	whitelist := make(map[string]struct{})
 
-	for _, w := range AlwaysWhite {
+	for _, w := range cfg.load().AlwaysWhite {
 		whitelist[w] = struct{}{}
 	}
 
-	for _, b := range StartBlack {
+	for _, b := range cfg.load().StartBlack {
 		blacklist[b] = struct{}{}
 	}
 
@@ -115,9 +122,9 @@ func IPBlacklistKeeper() {
 				strikecount[wr.ip] = 1
 			} else if strikecount[wr.ip] >= FAILSALLOWED {
 				blacklist[wr.ip] = struct{}{}
-				hl := fmt.Sprintf(Emit.Red+"%s"+Emit.Rst, wr.ip)
+				hl := fmt.Sprintf(cfg.load().Emit.Red+"%s"+cfg.load().Emit.Rst, wr.ip)
 				now := time.Now().Format(time.DateTime)
-				Emit.E(fmt.Sprintf(BLACK0, now, hl, len(blacklist)))
+				cfg.load().Emit.E(fmt.Sprintf(BLACK0, now, hl, len(blacklist)))
 				ret = true
 			} else {
 				strikecount[wr.ip]++
@@ -152,8 +159,8 @@ func ResponseStatsKeeper() {
 
 	warn := func(v int, frq int, fyi string) {
 		if v%frq == 0 {
-			hl := fmt.Sprintf(Emit.Yel+"%d"+Emit.Rst, v)
-			Emit.E(fmt.Sprintf(fyi, hl))
+			hl := fmt.Sprintf(cfg.load().Emit.Yel+"%d"+cfg.load().Emit.Rst, v)
+			cfg.load().Emit.E(fmt.Sprintf(fyi, hl))
 		}
 	}
 
@@ -175,35 +182,35 @@ func ResponseStatsKeeper() {
 		switch status.code {
 		case 200:
 			TwoHundred++
-			warn(TwoHundred, NF.FRQ200, FYI200)
+			warn(TwoHundred, cfg.load().NF.FRQ200, FYI200)
 		case 403:
 			// you are already on the blacklist...
 			FourOhThree++
 			// use of 'when' makes this different...
-			if FourOhThree%NF.FRQ403 == 0 {
-				hl := fmt.Sprintf(Emit.Yel+"%d"+Emit.Rst, FourOhThree)
-				Emit.E(fmt.Sprintf(FYI403, hl, status.ip, status.uri))
+			if FourOhThree%cfg.load().NF.FRQ403 == 0 {
+				hl := fmt.Sprintf(cfg.load().Emit.Yel+"%d"+cfg.load().Emit.Rst, FourOhThree)
+				cfg.load().Emit.E(fmt.Sprintf(FYI403, hl, status.ip, status.uri))
 			}
 		case 404:
 			FourOhFour++
-			warn(FourOhFour, NF.FRQ404, FYI404)
+			warn(FourOhFour, cfg.load().NF.FRQ404, FYI404)
 			blacklist(status, BLACK1)
 		case 405:
 			// these seem to come only from hostile scanners; it is a bug that needs fixing if a real user sees this
 			FourOhFive++
-			warn(FourOhFive, NF.FRQ405, FYI405)
+			warn(FourOhFive, cfg.load().NF.FRQ405, FYI405)
 			blacklist(status, BLACK3)
 		case 418:
 			// you are already on the blacklist...
 			FourOneEight++
 			// use of 'when' makes this different...
-			if FourOneEight%NF.FRQ418 == 0 {
-				hl := fmt.Sprintf(Emit.Yel+"%d"+Emit.Rst, FourOneEight)
-				Emit.E(fmt.Sprintf(FYI418, hl, status.ip, status.uri))
+			if FourOneEight%cfg.load().NF.FRQ418 == 0 {
+				hl := fmt.Sprintf(cfg.load().Emit.Yel+"%d"+cfg.load().Emit.Rst, FourOneEight)
+				cfg.load().Emit.E(fmt.Sprintf(FYI418, hl, status.ip, status.uri))
 			}
 		case 500:
 			FiveHundred++
-			warn(FiveHundred, NF.FRQ500, FYI500)
+			warn(FiveHundred, cfg.load().NF.FRQ500, FYI500)
 			blacklist(status, BLACK2)
 		default:
 			// do nothing: not interested
@@ -216,7 +223,7 @@ func ResponseStatsKeeper() {
 
 func BlacklistAndRedirect(c *echo.Context) error {
 	// you are on the list; register a lockout; redirect this abusive person to his/her own box
-	err := c.Redirect(http.StatusSeeOther, RedirectURL)
+	err := c.Redirect(http.StatusSeeOther, cfg.load().RedirectURL)
 	if err != nil {
 		return err
 	}
@@ -233,47 +240,106 @@ func BlacklistAndSendError(c *echo.Context) error {
 	lrc := http.StatusForbidden
 	blacklistmsg := BLACK0
 
-	if LockoutResponseCode == 418 {
+	if cfg.load().LockoutResponseCode == 418 {
 		lrc = http.StatusTeapot
 		blacklistmsg = BLACK2
 	}
 
 	// you are on the list; register a lockout; return without serving anything other than the error message
 	time.Sleep(SLOWDN * time.Second)
-	e := echo.NewHTTPError(lrc, fmt.Sprintf(blacklistmsg, c.RealIP()))
+	e := echo.NewHTTPError(lrc, fmt.Sprintf(blacklistmsg, extractIP(c)))
 	return e
 }
 
 //
-// vars
+// config (thread-safe)
+//
+
+// IPExtractor extracts the client IP from an Echo context.
+// By default it falls back to c.RealIP(), which trusts X-Forwarded-For / X-Real-IP headers.
+// If your server is behind a reverse proxy, configure Echo's trusted proxies so that
+// RealIP only trusts known upstream addresses:
+//
+//	e := echo.New()
+//	// then use the default IPExtractor (nil) — it will call c.RealIP() safely.
+//
+// To extract only from the TCP remote address, ignoring all proxy headers:
+// (caller needs "net" imported)
+//
+//	policeresponses.SetConfig(policeresponses.Config{
+//	    IPExtractor: func(c *echo.Context) string {
+//	        host, _, _ := net.SplitHostPort(c.Request().RemoteAddr)
+//	        return host
+//	    },
+//	})
+type IPExtractor func(c *echo.Context) string
+
+// Config holds all mutable settings. Swap it atomically via SetConfig().
+// Fields that are structs (NF) or slices (StartBlack/AlwaysWhite) should be set in
+// full; partial mutations to a previously-loaded snapshot have no effect.
+type Config struct {
+	Emit *Emitter
+	NF   notiffrq
+
+	LockoutResponseFnc  func(c *echo.Context) error
+	LockoutResponseCode int
+	RedirectURL         string
+
+	StartBlack  []string // read by IPBlacklistKeeper at startup
+	AlwaysWhite []string // read by IPBlacklistKeeper at startup
+
+	// IPExtractor overrides how the client IP is resolved.
+	// When nil (default) the middleware uses c.RealIP().
+	IPExtractor IPExtractor
+}
+
+type atomicValue struct{ v atomic.Value }
+
+func (a *atomicValue) load() Config {
+	if rv := a.v.Load(); rv != nil {
+		return rv.(Config)
+	}
+	return Config{}
+}
+
+func (a *atomicValue) store(c Config) { a.v.Store(c) }
+
+//
+// vars (internal)
 //
 
 var (
-	// Emit - how the messages are going to reach you
-	Emit = func() *Emitter { return &Emitter{E: defaultemit} }()
+	blistwr = make(chan writeblacklist)
+	blistrd = make(chan readblacklist)
+	slistwr = make(chan writestats)
+)
 
-	// NF - defaults for notification frequency
-	NF = func() *notiffrq {
-		return &notiffrq{
+var cfg atomicValue
+
+func init() {
+	cfg.store(Config{
+		Emit: &Emitter{E: defaultemit},
+		NF: notiffrq{
 			FRQ200: 1000,
 			FRQ403: 100,
 			FRQ404: 100,
 			FRQ405: 5,
 			FRQ418: 100,
 			FRQ500: 1,
-		}
-	}()
+		},
+		LockoutResponseFnc:  BlacklistAndRedirect,
+		LockoutResponseCode: 418,
+		RedirectURL:         "https://127.0.0.1",
+	})
+}
 
-	// StartBlack - []string of bad IPs; checked when IPBlacklistKeeper starts
-	StartBlack = []string{} // inspector will say "empty slice using a literal", but you have to do this one this way
+// SetConfig atomically replaces the entire configuration. Call this before starting
+// any keeper goroutines. The returned Config value is a copy; mutating it has no effect.
+func SetConfig(c Config) { cfg.store(c) }
 
-	// AlwaysWhite - []string of good IPs; checked when IPBlacklistKeeper starts
-	AlwaysWhite = []string{} // inspector will say "empty slice using a literal", but you have to do this one this way
-
-	blistwr = make(chan writeblacklist)
-	blistrd = make(chan readblacklist)
-	slistwr = make(chan writestats)
-)
+// GetConfig returns a consistent snapshot of the current configuration.
+// Mutating the returned value has no effect on future requests.
+func GetConfig() Config { return cfg.load() }
 
 //
 // structs

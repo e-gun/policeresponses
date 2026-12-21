@@ -8,10 +8,20 @@ cf `fail2ban`
 QUICKSTART
 
 e := echo.New()
-e.Use(policeresponses.PoliceRequestAndResponse)
-policeresponses.Emit.ColorOn()
-policeresponses.StartBlack = []string{ "1.1.1.1", "8.8.8.8" }
-policeresponses.AlwaysWhite = []string{ "127.0.0.1", "10.10.10.10" }
+e.Use(policeresponses.PoliceRequestAndResponseV5)
+
+// Set config BEFORE starting keeper goroutines.
+// GetConfig returns a snapshot; mutate it and pass to SetConfig.
+cfg := policeresponses.GetConfig()
+cfg.Emit.ColorOn()
+cfg.StartBlack = []string{ "1.1.1.1", "8.8.8.8" }
+cfg.AlwaysWhite = []string{ "127.0.0.1", "10.10.10.10" }
+
+// Optional: use a custom IP extractor to avoid trusting proxy headers
+// when not behind a reverse proxy (see IPExtractor docs for an example).
+
+policeresponses.SetConfig(cfg)
+
 go policeresponses.ResponseStatsKeeper()
 go policeresponses.IPBlacklistKeeper()
 ...
@@ -20,27 +30,49 @@ e.Logger.Fatal(e.Start(fmt.Sprintf("%s:%d", HostIP, HostPort)))
 ```
 
 ```
-THINGS TO TOGGLE (in 'support.go')
+CONFIGURATION (via GetConfig / SetConfig)
 
-[a] policeresponses.Emit
+All settings are managed through a single Config struct.
+GetConfig() returns a thread-safe snapshot; mutate it in place and call
+SetConfig(cfg) to atomically install the new values. Always call
+SetConfig before launching the keeper goroutines.
+
+[a] cfg.Emit
 
 emit to a file? to screen? in color?
+    cfg.Emit.ColorOn()  // enable ANSI colors
+    cfg.Emit.E = myLogger // redirect output to any logger
 
-[b] policeresponses.NF
+[b] cfg.NF
 
 how often do you want updates on 404s, etc?
+    cfg.NF.FRQ404 = 50   // notify every 50 404s
 
-[c] policeresponses.StartBlack
+[c] cfg.StartBlack
 
-[]string of bad IPs
+[]string of bad IPs (read at IPBlacklistKeeper startup)
 
-[d] policeresponses.AlwaysWhite
+[d] cfg.AlwaysWhite
 
-[]string of good IPs
+[]string of good IPs (read at IPBlacklistKeeper startup)
 
-[e]
-	LockoutResponseFnc = BlacklistAndRedirect
-	LockoutResponseCode = 418
-	RedirectURL         = "https://127.0.0.1"
-	
+[e] cfg.LockoutResponseFnc, cfg.LockoutResponseCode, cfg.RedirectURL
+
+lockout behaviour:
+    cfg.LockoutResponseFnc  = policeresponses.BlacklistAndRedirect // or BlacklistAndSendError
+    cfg.LockoutResponseCode = 418                                  // or http.StatusForbidden (403)
+    cfg.RedirectURL         = "https://127.0.0.1"
+
+[f] cfg.IPExtractor
+
+how the client IP is resolved:
+    cfg.IPExtractor = nil // default: c.RealIP() (trusts proxy headers when behind a reverse proxy)
+
+    To ignore all proxy headers and always use the TCP remote address,
+    import "net" in your own code and do:
+    cfg.IPExtractor = func(c *echo.Context) string {
+        host, _, _ := net.SplitHostPort(c.Request().RemoteAddr)
+        return host
+    }
+
 ```
