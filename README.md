@@ -13,7 +13,7 @@ e.Use(policeresponses.PoliceRequestAndResponseV5)
 // Set config BEFORE starting keeper goroutines.
 // GetConfig returns a snapshot; mutate it and pass to SetConfig.
 cfg := policeresponses.GetConfig()
-cfg.Emit.ColorOn()
+cfg.Emit = cfg.Emit.WithColors()            // immutable color toggle
 cfg.StartBlack = []string{ "1.1.1.1", "8.8.8.8" }
 cfg.AlwaysWhite = []string{ "127.0.0.1", "10.10.10.10" }
 
@@ -40,8 +40,9 @@ SetConfig before launching the keeper goroutines.
 [a] cfg.Emit
 
 emit to a file? to screen? in color?
-    cfg.Emit.ColorOn()  // enable ANSI colors
-    cfg.Emit.E = myLogger // redirect output to any logger
+    cfg.Emit = cfg.Emit.WithColors()      // enable ANSI colors (immutable)
+    cfg.Emit = cfg.Emit.WithoutColors()   // disable ANSI colors (immutable)
+    cfg.Emit.E = myLogger                 // redirect output to any logger
 
 [b] cfg.NF
 

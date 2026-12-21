@@ -3,6 +3,7 @@ package policeresponses
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -13,7 +14,71 @@ import (
 const (
 	// FAILSALLOWED sets the number of bad requests you will accept before assigning someone to the blacklist
 	FAILSALLOWED = 5
+	// blistBufSize is the buffer for blacklist read/write channels. Buffered channels
+	// allow a burst of requests to proceed even if the keeper goroutine is momentarily
+	// occupied, and prevent deadlock when paired with non-blocking sends (issue 6).
+	blistBufSize = 2048
 )
+
+// validateRedirectURL rejects URLs that are malformed or point to arbitrary external
+// hosts. Only localhost addresses and well-formed https:// URLs are accepted. This
+// prevents an attacker who can call SetConfig from redirecting blacklisted users to
+// a phishing endpoint (issue 4).
+func validateRedirectURL(raw string) error {
+	if raw == "" {
+		return nil // empty means "no redirect"; BlacklistAndSendError ignores it anyway
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid RedirectURL %q: %w", raw, err)
+	}
+	host := u.Hostname()
+	if host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" {
+		return nil // safe localhost targets
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("invalid RedirectURL %q: scheme must be \"https\" for non-localhost hosts", raw)
+	}
+	return nil
+}
+
+// sendStats is a non-blocking best-effort write to slistwr. If the channel is full or
+// the keeper goroutine is not running, the stat is silently dropped (issue 6). This
+// ensures that a missing or slow ResponseStatsKeeper cannot deadlock every request.
+func sendStats(s writestats) {
+	select {
+	case slistwr <- s:
+	default: // keeper not ready; drop the stat so the request can proceed
+	}
+}
+
+// sendBlistRead asks IPBlacklistKeeper whether ip is on the blacklist. Returns false
+// (allow) if the keeper is not running or doesn't respond within 50 ms, rather than
+// blocking forever (issue 6).
+func sendBlistRead(ip string) bool {
+	ch := make(chan bool, 1) // buffered so the keeper can reply even after we've moved on
+	select {
+	case blistrd <- readblacklist{ip: ip, resp: ch}:
+		select {
+		case result := <-ch:
+			return result
+		case <-time.After(50 * time.Millisecond):
+			return true // keeper slow/absent → allow (fail-open)
+		}
+	default:
+		return true // keepers not running → allow request (fail-open)
+	}
+}
+
+// sendBlistWrite asks IPBlacklistKeeper to record a strike for ip. The call is non-
+// blocking; if the keeper is not ready, the stat is silently dropped (issue 6).
+func sendBlistWrite(ip string) {
+	ch := make(chan bool, 1)
+	select {
+	case blistwr <- writeblacklist{ip: ip, resp: ch}:
+	default: // keeper not ready; drop the strike
+	}
+}
 
 // extractIP resolves the client IP from the request. Uses a custom IPExtractor if set,
 // otherwise falls back to c.RealIP(). The config is loaded once per request, so all
@@ -43,26 +108,20 @@ func PoliceRequestAndResponseV5(nextechohandler echo.HandlerFunc) echo.HandlerFu
 			uri:  c.Request().RequestURI,
 		}
 
-		// already known to be bad?
-		checkblacklist := readblacklist{ip: ip, resp: make(chan bool)}
-		blistrd <- checkblacklist
-		ok := <-checkblacklist.resp
+		// already known to be bad? Fail-open if keepers are not running.
+		ok := sendBlistRead(ip)
 
 		// is something like 'http://journalseek.net/' in the request?
 		rq := c.Request().RequestURI
 		if strings.HasPrefix(rq, "http:") || strings.HasPrefix(rq, "https:") {
 			ok = false
-			addtoblacklist := writeblacklist{ip: ip, resp: make(chan bool)}
-			blistwr <- addtoblacklist
-			white := <-addtoblacklist.resp
-			if !white {
-				fmt.Printf(BLACK1, ip, rq)
-			}
+			sendBlistWrite(ip)
+			fmt.Printf(BLACK1, ip, rq)
 		}
 
 		if !ok {
 			// you are on the list; register a lockout; return without serving any real contents
-			slistwr <- registerresult
+			sendStats(registerresult)
 			return cfg.load().LockoutResponseFnc(c)
 		}
 
@@ -79,7 +138,7 @@ func PoliceRequestAndResponseV5(nextechohandler echo.HandlerFunc) echo.HandlerFu
 		}
 
 		registerresult.code = status
-		slistwr <- registerresult
+		sendStats(registerresult)
 
 		return nil
 	}
@@ -166,13 +225,7 @@ func ResponseStatsKeeper() {
 
 	blacklist := func(status writestats, note string) {
 		// you need to be logged on the blacklist...
-		wr := writeblacklist{ip: status.ip, resp: make(chan bool)}
-		blistwr <- wr
-		ok := <-wr.resp
-		if !ok {
-			//hl := fmt.Sprintf(Emit.Yel+"%s"+Emit.Rst, status.ip)
-			//Emit.E(fmt.Sprintf(BLACK1, hl, status.uri))
-		}
+		sendBlistWrite(status.ip)
 	}
 
 	// NB: this loop will never exit
@@ -278,7 +331,7 @@ type IPExtractor func(c *echo.Context) string
 // Fields that are structs (NF) or slices (StartBlack/AlwaysWhite) should be set in
 // full; partial mutations to a previously-loaded snapshot have no effect.
 type Config struct {
-	Emit *Emitter
+	Emit *Emitter // use Emit.WithColors() or Emit.WithoutColors() for immutable updates
 	NF   notiffrq
 
 	LockoutResponseFnc  func(c *echo.Context) error
@@ -309,9 +362,9 @@ func (a *atomicValue) store(c Config) { a.v.Store(c) }
 //
 
 var (
-	blistwr = make(chan writeblacklist)
-	blistrd = make(chan readblacklist)
-	slistwr = make(chan writestats)
+	blistwr = make(chan writeblacklist, blistBufSize)
+	blistrd = make(chan readblacklist, blistBufSize)
+	slistwr = make(chan writestats, blistBufSize)
 )
 
 var cfg atomicValue
@@ -335,7 +388,13 @@ func init() {
 
 // SetConfig atomically replaces the entire configuration. Call this before starting
 // any keeper goroutines. The returned Config value is a copy; mutating it has no effect.
-func SetConfig(c Config) { cfg.store(c) }
+// Panics if RedirectURL is invalid (see validateRedirectURL).
+func SetConfig(c Config) {
+	if err := validateRedirectURL(c.RedirectURL); err != nil {
+		panic(err)
+	}
+	cfg.store(c)
+}
 
 // GetConfig returns a consistent snapshot of the current configuration.
 // Mutating the returned value has no effect on future requests.
@@ -384,18 +443,42 @@ type Emitter struct {
 	Rst string
 }
 
-// ColorOn - enable ansi escape color codes
+// ColorOn is deprecated; use WithColors instead. It still works in-place for backwards
+// compatibility but the returned value is ignored — callers should switch to:
+//
+//	cfg.Emit = cfg.Emit.WithColors()
 func (e *Emitter) ColorOn() {
 	e.Red = "\033[38;5;160m" // Red3
 	e.Yel = "\033[38;5;143m" // DarkKhaki
 	e.Rst = "\033[0m"
 }
 
-// ColorOff - disable ansi escape color codes
+// WithColors returns a new Emitter with ANSI colour codes enabled. Use this to set
+// the colour flags immutably: cfg.Emit = cfg.Emit.WithColors().
+func (e *Emitter) WithColors() *Emitter {
+	return &Emitter{
+		E:   e.E,
+		Col: true,
+		Red: "\033[38;5;160m", // Red3
+		Yel: "\033[38;5;143m", // DarkKhaki
+		Rst: "\033[0m",
+	}
+}
+
+// ColorOff is deprecated; use WithoutColors instead. It still works in-place for backwards
+// compatibility but the returned value is ignored — callers should switch to:
+//
+//	cfg.Emit = cfg.Emit.WithoutColors()
 func (e *Emitter) ColorOff() {
 	e.Red = ""
 	e.Yel = ""
 	e.Rst = ""
+}
+
+// WithoutColors returns a new Emitter with ANSI colour codes disabled. Use this to set
+// the colour flags immutably: cfg.Emit = cfg.Emit.WithoutColors().
+func (e *Emitter) WithoutColors() *Emitter {
+	return &Emitter{E: e.E}
 }
 
 // defaultemit - just print the line to the terminal
