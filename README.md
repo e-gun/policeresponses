@@ -44,7 +44,11 @@ GetConfig() returns a thread-safe snapshot; mutate it in place and call
 SetConfig(cfg) to atomically install the new values. Always call
 SetConfig before launching the keeper goroutines.
 
-[a] cfg.Emit
+IMPORTANT: cfg.Emit must never be nil — SetConfig panics if so. The nil-safety
+helpers (safeEmit, safeColors) guard against accidental nil after startup, but
+the initial config requires a valid Emitter.
+
+[a] cfg.Emit  [required — cannot be nil]
 
 emit to a file? to screen? in color?
     cfg.Emit = cfg.Emit.WithColors()      // enable ANSI colors (immutable)
@@ -70,6 +74,10 @@ lockout behaviour:
     cfg.LockoutResponseFnc  = policeresponses.BlacklistAndRedirect // or BlacklistAndSendError
     cfg.LockoutResponseCode = 418                                  // or http.StatusForbidden (403)
     cfg.RedirectURL         = "https://127.0.0.1"
+
+NOTE: RedirectURL must target localhost only (127.0.0.1, ::1, localhost).
+External hosts are rejected to prevent accidental open-redirect setups.
+An empty string disables the redirect (BlacklistAndSendError ignores it).
 
 [f] cfg.IPExtractor
 

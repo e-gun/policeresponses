@@ -96,6 +96,7 @@ func TestIPExtractorDefault(t *testing.T) {
 	// Set a custom extractor and verify it persists
 	SetConfig(Config{
 		IPExtractor: func(_ *echo.Context) string { return "1.2.3.4" },
+		Emit:        &Emitter{E: defaultemit}, // required by SetConfig (re-audit 3 fix)
 	})
 
 	c2 := GetConfig()
@@ -113,7 +114,40 @@ func TestIPExtractorDefault(t *testing.T) {
 	})
 }
 
-// --- Issue 4: RedirectURL validation ---
+// --- Re-audit 3: Emit validation ---
+
+func TestSetConfigRejectsNilEmit(t *testing.T) {
+	c := GetConfig()
+	c.Emit = nil // intentionally bad
+
+	defer func() {
+		if r := recover(); r == nil {
+			t.Error("expected panic when SetConfig is called with Emit = nil")
+		}
+	}()
+	SetConfig(c)
+}
+
+func TestSafeEmitWithNilEmitterDoesNotPanic(t *testing.T) {
+	// Even if Emit were nil (shouldn't happen due to SetConfig validation),
+	// safeEmit must not panic. We test this directly by setting config internally.
+	base := GetConfig()
+	// Replace the stored config temporarily with a nil emitter
+	cfg.store(Config{
+		Emit: nil, // deliberately bypasses validation
+		NF:   base.NF,
+	})
+
+	// safeEmit should silently do nothing instead of panicking
+	safeEmit("test message")
+	_, _, _ = safeColors()
+
+	// Restore valid config
+	base.Emit = &Emitter{E: defaultemit}
+	cfg.store(base)
+}
+
+// --- Re-audit 4: RedirectURL rejects external hosts ---
 
 func TestRedirectURLValidation(t *testing.T) {
 	tests := []struct {
@@ -121,12 +155,12 @@ func TestRedirectURLValidation(t *testing.T) {
 		url     string
 		wantErr bool
 	}{
-		{"localhost", "https://127.0.0.1", false},
-		{"localhost name", "http://localhost:9999/blocked", false},
+		{"localhost https", "https://127.0.0.1", false},
+		{"localhost name http", "http://localhost:9999/blocked", false},
 		{"IPv6 localhost", "https://[::1]/", false},
 		{"empty", "", false},
-		{"external https", "https://example.com/", false},
-		{"external http", "http://evil.com/phish", true}, // non-localhost must be https
+		{"external https", "https://example.com/", true}, // rejected (re-audit 4)
+		{"external http", "http://evil.com/phish", true}, // rejected (non-localhost)
 		{"malformed", "://nope", true},
 	}
 

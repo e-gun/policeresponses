@@ -29,10 +29,30 @@ const (
 	blistBlacklistTTL = 72 * time.Hour
 )
 
+// safeEmit is a nil-guard for cfg.load().Emit. All code paths that need to log should
+// use safeEmit() instead of loading config inline — if the user configured Emit = nil,
+// these calls become no-ops rather than panics (re-audit 3 fix).
+func safeEmit(msg string) {
+	c := cfg.load()
+	if c.Emit == nil {
+		return // safety net: nil emitter → no-op, no panic
+	}
+	c.Emit.E(msg)
+}
+
+// safeColors returns the ANSI colour codes from config, with nil-emitter guards.
+func safeColors() (red, yel, rst string) {
+	c := cfg.load()
+	if c.Emit == nil {
+		return "", "", "" // no colors when emitter is nil
+	}
+	return c.Emit.Red, c.Emit.Yel, c.Emit.Rst
+}
+
 // validateRedirectURL rejects URLs that are malformed or point to arbitrary external
-// hosts. Only localhost addresses and well-formed https:// URLs are accepted. This
-// prevents an attacker who can call SetConfig from redirecting blacklisted users to
-// a phishing endpoint (issue 4).
+// hosts. Only localhost addresses (127.0.0.1, ::1, localhost) are accepted. External
+// hosts are rejected even over https, because the intent is to bounce bad actors back
+// to their own box — never send them to a third party (re-audit 4 fix).
 func validateRedirectURL(raw string) error {
 	if raw == "" {
 		return nil // empty means "no redirect"; BlacklistAndSendError ignores it anyway
@@ -42,13 +62,14 @@ func validateRedirectURL(raw string) error {
 		return fmt.Errorf("invalid RedirectURL %q: %w", raw, err)
 	}
 	host := u.Hostname()
-	if host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" {
+	switch host {
+	case "localhost", "127.0.0.1", "::1":
 		return nil // safe localhost targets
+	case "":
+		return fmt.Errorf("invalid RedirectURL %q: no host specified", raw)
+	default:
+		return fmt.Errorf("invalid RedirectURL %q: only localhost (127.0.0.1, ::1, localhost) is allowed; external hosts are rejected", raw)
 	}
-	if u.Scheme != "https" {
-		return fmt.Errorf("invalid RedirectURL %q: scheme must be \"https\" for non-localhost hosts", raw)
-	}
-	return nil
 }
 
 // blistEntry holds per-IP metadata tracked by the blacklist store.
@@ -125,10 +146,10 @@ func (b *blistStore) recordStrike(ip string) bool {
 		b.mu.Unlock()
 		newlyBlacklisted = true
 		// emit outside the lock (the log callback may be slow)
-		c := cfg.load()
-		hl := fmt.Sprintf(c.Emit.Red+"%s"+c.Emit.Rst, ip)
 		ts := now.Format(time.DateTime)
-		c.Emit.E(fmt.Sprintf("(%s) %s blacklisted: too many errors; blacklist count now %d", ts, hl, count))
+		red, _, rst := safeColors()
+		hl := fmt.Sprintf(red+"%s"+rst, ip)
+		safeEmit(fmt.Sprintf("(%s) %s blacklisted: too many errors; blacklist count now %d", ts, hl, count))
 	} else {
 		b.mu.Unlock()
 	}
@@ -224,9 +245,7 @@ func (b *blistStore) sweepLoop(ctx context.Context) {
 		case <-ticker.C:
 			evicted := b.sweep(time.Now())
 			if evicted > 0 {
-				c := cfg.load()
-				size := b.size()
-				c.Emit.E(fmt.Sprintf(sweepLog, evicted, size))
+				safeEmit(fmt.Sprintf(sweepLog, evicted, b.size()))
 			}
 		}
 	}
@@ -340,8 +359,9 @@ func ResponseStatsKeeper() {
 
 	warn := func(v int, frq int, fyi string) {
 		if v%frq == 0 {
-			hl := fmt.Sprintf(cfg.load().Emit.Yel+"%d"+cfg.load().Emit.Rst, v)
-			cfg.load().Emit.E(fmt.Sprintf(fyi, hl))
+			_, yel, rst := safeColors()
+			hl := fmt.Sprintf(yel+"%d"+rst, v)
+			safeEmit(fmt.Sprintf(fyi, hl))
 		}
 	}
 
@@ -350,10 +370,16 @@ func ResponseStatsKeeper() {
 		blist.recordStrike(status.ip)
 	}
 
+	// emitColored emits a formatted log with highlighted first arg.
+	emitColored := func(fyi string, highlight int, rest ...any) {
+		_, yel, rst := safeColors()
+		hl := fmt.Sprintf(yel+"%d"+rst, highlight)
+		safeEmit(fmt.Sprintf(fyi, append([]any{hl}, rest...)...))
+	}
+
 	// NB: this loop will never exit
 	for {
 		status := <-slistwr
-		// when := time.Now().Format(time.RFC822)
 		switch status.code {
 		case 200:
 			TwoHundred++
@@ -361,10 +387,8 @@ func ResponseStatsKeeper() {
 		case 403:
 			// you are already on the blacklist...
 			FourOhThree++
-			// use of 'when' makes this different...
 			if FourOhThree%cfg.load().NF.FRQ403 == 0 {
-				hl := fmt.Sprintf(cfg.load().Emit.Yel+"%d"+cfg.load().Emit.Rst, FourOhThree)
-				cfg.load().Emit.E(fmt.Sprintf(FYI403, hl, status.ip, status.uri))
+				emitColored(FYI403, FourOhThree, status.ip, status.uri)
 			}
 		case 404:
 			FourOhFour++
@@ -378,10 +402,8 @@ func ResponseStatsKeeper() {
 		case 418:
 			// you are already on the blacklist...
 			FourOneEight++
-			// use of 'when' makes this different...
 			if FourOneEight%cfg.load().NF.FRQ418 == 0 {
-				hl := fmt.Sprintf(cfg.load().Emit.Yel+"%d"+cfg.load().Emit.Rst, FourOneEight)
-				cfg.load().Emit.E(fmt.Sprintf(FYI418, hl, status.ip, status.uri))
+				emitColored(FYI418, FourOneEight, status.ip, status.uri)
 			}
 		case 500:
 			FiveHundred++
@@ -525,10 +547,13 @@ func init() {
 
 // SetConfig atomically replaces the entire configuration. Call this before starting
 // any keeper goroutines. The returned Config value is a copy; mutating it has no effect.
-// Panics if RedirectURL is invalid (see validateRedirectURL).
+// Panics if RedirectURL is invalid (see validateRedirectURL) or Emit is nil.
 func SetConfig(c Config) {
 	if err := validateRedirectURL(c.RedirectURL); err != nil {
 		panic(err)
+	}
+	if c.Emit == nil {
+		panic("policeresponses.SetConfig: Emit must not be nil; use &Emitter{E: yourLogger}")
 	}
 	cfg.store(c)
 }
