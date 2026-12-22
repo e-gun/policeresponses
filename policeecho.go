@@ -19,15 +19,15 @@ const (
 	FAILSALLOWED = 5
 
 	// blistSweepInterval controls how often the sweep goroutine purges expired entries.
-	blistSweepInterval = 5 * time.Minute
+	blistSweepInterval = 1 * time.Hour
 
 	// blistStrikeTTL is how long a strike-count entry survives without activity.
 	// Stricter than the blacklist TTL so that IPs can "cool down" and be re-evaluated.
-	blistStrikeTTL = 24 * time.Hour
+	blistStrikeTTL = 7 * 24 * time.Hour
 
 	// blistBlacklistTTL is how long a blacklisted entry survives before being removed.
 	// Longer than strikeTTL to give the ban enough time to take effect.
-	blistBlacklistTTL = 72 * time.Hour
+	blistBlacklistTTL = 28 * 24 * time.Hour
 )
 
 // safeEmit is a nil-guard for cfg.load().Emit. All code paths that need to log should
@@ -133,7 +133,7 @@ func (b *blistStore) isBlacklisted(ip string) bool {
 		return false
 	}
 	e, ok := b.entries[ip]
-	if !ok || e.strikes < int(FAILSALLOWED) {
+	if !ok || e.strikes < FAILSALLOWED {
 		return false
 	}
 	return true // purely a read; timestamp refresh is unnecessary
@@ -161,7 +161,7 @@ func (b *blistStore) recordStrike(ip string) bool {
 	e.strikes++
 
 	newlyBlacklisted := false
-	if e.strikes >= int(FAILSALLOWED) {
+	if e.strikes >= FAILSALLOWED {
 		count := countBlacklisted(b.entries, b.whitelist)
 		b.mu.Unlock()
 		newlyBlacklisted = true
@@ -194,7 +194,7 @@ func (b *blistStore) sweep(now time.Time) int {
 			continue
 		}
 		expireAt := strikeCutoff
-		if e.strikes >= int(FAILSALLOWED) {
+		if e.strikes >= FAILSALLOWED {
 			expireAt = banCutoff // blacklisted entries live longer
 		}
 		if e.ts.Before(expireAt) {
@@ -213,7 +213,7 @@ func countBlacklisted(entries map[string]*blistEntry, whitelist map[string]struc
 		if _, w := whitelist[ip]; w {
 			continue
 		}
-		if e.strikes >= int(FAILSALLOWED) {
+		if e.strikes >= FAILSALLOWED {
 			n++
 		}
 	}
