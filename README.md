@@ -28,9 +28,10 @@ policeresponses.SetConfig(cfg)
 cancelBlist := policeresponses.IPBlacklistKeeper()
 defer cancelBlist()
 
-// ResponseStatsKeeper starts async log dispatch and periodic notification
-// summaries. Stats counters are now recorded inline (atomic) per request —
-// the goroutine only handles logging. The returned cancel stops it.
+// ResponseStatsKeeper starts an async log dispatcher that drains buffered
+// log messages through the configured Emitter. Per-request stat notifications
+// are emitted inline (event-driven) — no periodic summaries. The returned
+// cancel stops the log dispatcher.
 cancelStats := policeresponses.ResponseStatsKeeper()
 defer cancelStats()
 
@@ -60,12 +61,14 @@ emit to a file? to screen? in color?
 
 [b] cfg.NF
 
-how often do you want periodic notification summaries?
-These are emitted every 5 seconds by ResponseStatsKeeper:
-    cfg.NF.FRQ404 = 50   // notify every 50 404s in the summary
+how often do you want per-event notification summaries?
+Notifications are emitted inline on each qualifying counter increment:
+    cfg.NF.FRQ404 = 50   // emit a StatusNotFound count after every 50th 404
+    cfg.NF.FRQ200 = 0    // set to 0 to disable notifications for that code
 
 NOTE: Per-request strike logging for 404/405/500 is handled asynchronously
-via a buffered log channel — it never blocks the request handler.
+via a buffered log channel — it never blocks the request handler. The NF
+frequency fields gate only the summary-line notifications, not per-strike logs.
 
 [c] cfg.StartBlack
 

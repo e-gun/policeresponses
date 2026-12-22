@@ -383,31 +383,84 @@ type statsCounters struct {
 // sequential ResponseStatsKeeper loop, so increments happen in parallel (re-audit 5).
 var statsCount statsCounters
 
-// recordStat atomically increments the appropriate counter for code and records the
-// last blocked request if applicable. This runs inline with each request — no goroutine
-// serialization bottleneck (re-audit 5 fix).
-func recordStat(code int, ip, uri string) {
+// notifyOnIncrement checks whether an incremental counter value (the value AFTER
+// incrementing) meets the configured frequency threshold, and if so emits a one-line
+// notification through safeEmit. This is called inline from recordStat (see below).
+func notifyOnIncrement(code int, n int64, nfVal int, ip, uri string) {
+	if n%int64(nfVal) != 0 || n == 0 {
+		return // not time to notify
+	}
+	_, yel, rst := safeColors()
+	hl := fmt.Sprintf(yel+"%d"+rst, n)
+
 	switch code {
 	case http.StatusOK:
-		atomic.AddInt64(&statsCount.TwoHundred, 1)
+		safeEmit(fmt.Sprintf("StatusOK count is %s\n", hl))
 	case http.StatusForbidden:
-		atomic.AddInt64(&statsCount.FourOhThree, 1)
-		lastBlocked.Store(writestats{code: code, ip: ip, uri: uri})
+		safeEmit(fmt.Sprintf("StatusForbidden count is %s. Last blocked was %s requesting '%s'\n", hl, ip, uri))
 	case http.StatusNotFound:
-		atomic.AddInt64(&statsCount.FourOhFour, 1)
+		safeEmit(fmt.Sprintf("StatusNotFound count is %s\n", hl))
+	case http.StatusMethodNotAllowed:
+		safeEmit(fmt.Sprintf("MethodNotAllowed count is %s\n", hl))
+	case http.StatusTeapot:
+		safeEmit(fmt.Sprintf("I'm a teapot count is %s. Last blocked was %s requesting '%s'\n", hl, ip, uri))
+	case http.StatusInternalServerError:
+		safeEmit(fmt.Sprintf("StatusInternalServerError count is %s\n", hl))
+	}
+}
+
+// recordStat atomically increments the appropriate counter for code and records the
+// last blocked request if applicable. It also emits a notification when the counter
+// hits a frequency threshold configured via cfg.NF — so notifications fire immediately
+// on each qualifying increment rather than in periodic batch summaries. Runs inline
+// with each request, no goroutine serialization bottleneck (re-audit 5 fix).
+func recordStat(code int, ip, uri string) {
+	var n int64
+
+	switch code {
+	case http.StatusOK:
+		n = atomic.AddInt64(&statsCount.TwoHundred, 1)
+		if cfg.load().NF.FRQ200 > 0 {
+			notifyOnIncrement(code, n, cfg.load().NF.FRQ200, ip, uri)
+		}
+
+	case http.StatusForbidden:
+		n = atomic.AddInt64(&statsCount.FourOhThree, 1)
+		lastBlocked.Store(writestats{code: code, ip: ip, uri: uri})
+		if cfg.load().NF.FRQ403 > 0 {
+			notifyOnIncrement(code, n, cfg.load().NF.FRQ403, ip, uri)
+		}
+
+	case http.StatusNotFound:
+		n = atomic.AddInt64(&statsCount.FourOhFour, 1)
 		safeLog(fmt.Sprintf("[%s] StatusNotFound for URI '%s'", ip, uri))
 		blist.recordStrike(ip)
+		if cfg.load().NF.FRQ404 > 0 {
+			notifyOnIncrement(code, n, cfg.load().NF.FRQ404, ip, uri)
+		}
+
 	case http.StatusMethodNotAllowed:
-		atomic.AddInt64(&statsCount.FourOhFive, 1)
+		n = atomic.AddInt64(&statsCount.FourOhFive, 1)
 		safeLog(fmt.Sprintf("[%s] MethodNotAllowed for URI '%s'", ip, uri))
 		blist.recordStrike(ip)
+		if cfg.load().NF.FRQ405 > 0 {
+			notifyOnIncrement(code, n, cfg.load().NF.FRQ405, ip, uri)
+		}
+
 	case http.StatusTeapot:
-		atomic.AddInt64(&statsCount.FourOneEight, 1)
+		n = atomic.AddInt64(&statsCount.FourOneEight, 1)
 		lastBlocked.Store(writestats{code: code, ip: ip, uri: uri})
+		if cfg.load().NF.FRQ418 > 0 {
+			notifyOnIncrement(code, n, cfg.load().NF.FRQ418, ip, uri)
+		}
+
 	case http.StatusInternalServerError:
-		atomic.AddInt64(&statsCount.FiveHundred, 1)
+		n = atomic.AddInt64(&statsCount.FiveHundred, 1)
 		safeLog(fmt.Sprintf("[%s] InternalServerError for URI '%s'", ip, uri))
 		blist.recordStrike(ip)
+		if cfg.load().NF.FRQ500 > 0 {
+			notifyOnIncrement(code, n, cfg.load().NF.FRQ500, ip, uri)
+		}
 	}
 }
 
@@ -428,14 +481,12 @@ func logDispatcher(ctx context.Context) {
 			}
 			safeEmit(msg)
 		case <-ticker.C:
-			// Flush any remaining buffered log messages before exiting select.
-			// This ensures we don't lose messages during periodic flushes.
+			// Flush any remaining buffered log messages.
 			for len(logCh) > 0 {
 				select {
 				case msg := <-logCh:
 					safeEmit(msg)
 				default:
-					// channel drained
 					goto next
 				}
 			}
@@ -444,63 +495,13 @@ func logDispatcher(ctx context.Context) {
 	}
 }
 
-// ResponseStatsKeeper is deprecated. Stats are now recorded inline with atomic counters
-// (re-audit 5). This function exists for backwards compatibility — it only starts the
-// async log dispatcher and emits periodic notification summaries. The returned cancel
-// function stops both the log dispatcher and notification ticker.
+// ResponseStatsKeeper starts the async log dispatcher that drains the buffered log
+// channel through the configured Emitter. Per-request stat notifications are now
+// emitted inline from recordStat (no periodic summaries). The returned cancel function
+// stops the log dispatcher.
 func ResponseStatsKeeper() context.CancelFunc {
 	ctx, cancel := context.WithCancel(context.Background())
-
-	// Start the async log dispatcher (re-audit 6)
 	go logDispatcher(ctx)
-
-	// Periodic notification emitter — replaces inline logging in stats loop
-	const notifInterval = 5 * time.Second
-	ticker := time.NewTicker(notifInterval)
-	go func() {
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				nf := cfg.load().NF
-				counters := statsCounters{
-					TwoHundred:   atomic.LoadInt64(&statsCount.TwoHundred),
-					FourOhThree:  atomic.LoadInt64(&statsCount.FourOhThree),
-					FourOhFour:   atomic.LoadInt64(&statsCount.FourOhFour),
-					FourOhFive:   atomic.LoadInt64(&statsCount.FourOhFive),
-					FourOneEight: atomic.LoadInt64(&statsCount.FourOneEight),
-					FiveHundred:  atomic.LoadInt64(&statsCount.FiveHundred),
-				}
-
-				if counters.TwoHundred%int64(nf.FRQ200) == 0 && counters.TwoHundred > 0 {
-					_, yel, rst := safeColors()
-					hl := fmt.Sprintf(yel+"%d"+rst, counters.TwoHundred)
-					safeEmit(fmt.Sprintf("StatusOK count is %s\n", hl))
-				}
-				if lb, ok := lastBlocked.Load().(writestats); ok {
-					switch counters.FourOhThree % int64(nf.FRQ403) {
-					case 0:
-						_, yel, rst := safeColors()
-						hl := fmt.Sprintf(yel+"%d"+rst, counters.FourOhThree)
-						safeEmit(fmt.Sprintf("StatusForbidden count is %s. Last blocked was %s requesting '%s'\n", hl, lb.ip, lb.uri))
-					}
-				}
-				if counters.FourOneEight%int64(nf.FRQ418) == 0 && counters.FourOneEight > 0 {
-					_, yel, rst := safeColors()
-					hl := fmt.Sprintf(yel+"%d"+rst, counters.FourOneEight)
-					safeEmit(fmt.Sprintf("I'm a teapot count is %s\n", hl))
-				}
-				if counters.FiveHundred > 0 && counters.FiveHundred%int64(nf.FRQ500) == 0 {
-					_, yel, rst := safeColors()
-					hl := fmt.Sprintf(yel+"%d"+rst, counters.FiveHundred)
-					safeEmit(fmt.Sprintf("StatusInternalServerError count is %s\n", hl))
-				}
-			}
-		}
-	}()
-
 	return cancel
 }
 
