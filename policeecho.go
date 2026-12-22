@@ -1,6 +1,7 @@
 package policeresponses
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -15,6 +16,17 @@ import (
 const (
 	// FAILSALLOWED sets the number of bad requests you will accept before assigning someone to the blacklist
 	FAILSALLOWED = 5
+
+	// blistSweepInterval controls how often the sweep goroutine purges expired entries.
+	blistSweepInterval = 5 * time.Minute
+
+	// blistStrikeTTL is how long a strike-count entry survives without activity.
+	// Stricter than the blacklist TTL so that IPs can "cool down" and be re-evaluated.
+	blistStrikeTTL = 24 * time.Hour
+
+	// blistBlacklistTTL is how long a blacklisted entry survives before being removed.
+	// Longer than strikeTTL to give the ban enough time to take effect.
+	blistBlacklistTTL = 72 * time.Hour
 )
 
 // validateRedirectURL rejects URLs that are malformed or point to arbitrary external
@@ -39,28 +51,33 @@ func validateRedirectURL(raw string) error {
 	return nil
 }
 
+// blistEntry holds per-IP metadata tracked by the blacklist store.
+type blistEntry struct {
+	strikes int       // accumulated strikes
+	ts      time.Time // last activity (strike, ban, or hit-check)
+}
+
 // blistStore holds the blacklist, whitelist and strike counters behind an RWMutex.
 // Reads (isBlacklisted) take a shared lock — they run in parallel with each other.
-// Writes (recordStrike) take an exclusive lock — they only happen on error responses,
-// so contention is minimal. This replaces the old single-goroutine channel-based keeper.
+// Writes (recordStrike, sweep) take an exclusive lock — only needed for mutations.
+// Entries expire after a configurable TTL so the maps do not grow without bound (re-audit 1).
 type blistStore struct {
-	mu          sync.RWMutex
-	blacklist   map[string]struct{}
-	whitelist   map[string]struct{}
-	strikecount map[string]int
+	mu        sync.RWMutex
+	entries   map[string]*blistEntry // all IPs that have been struck or blacklisted
+	whitelist map[string]struct{}    // whitelisted IPs are never tracked in entries
 }
 
 func newBlistStore(whitelist, blacklist []string) *blistStore {
 	bs := &blistStore{
-		blacklist:   make(map[string]struct{}),
-		whitelist:   make(map[string]struct{}),
-		strikecount: make(map[string]int),
+		entries:   make(map[string]*blistEntry),
+		whitelist: make(map[string]struct{}),
 	}
 	for _, w := range whitelist {
 		bs.whitelist[w] = struct{}{}
 	}
+	now := time.Now()
 	for _, b := range blacklist {
-		bs.blacklist[b] = struct{}{}
+		bs.entries[b] = &blistEntry{ts: now} // pre-seeded blacklisted IPs
 	}
 	return bs
 }
@@ -74,8 +91,11 @@ func (b *blistStore) isBlacklisted(ip string) bool {
 	if _, ok := b.whitelist[ip]; ok {
 		return false
 	}
-	_, blocked := b.blacklist[ip]
-	return blocked
+	e, ok := b.entries[ip]
+	if !ok || e.strikes < int(FAILSALLOWED) {
+		return false
+	}
+	return true // purely a read; timestamp refresh is unnecessary
 }
 
 // recordStrike increments the strike count for ip. Once FAILSALLOWED is reached,
@@ -88,44 +108,127 @@ func (b *blistStore) recordStrike(ip string) bool {
 		b.mu.Unlock()
 		return false
 	}
-	// already blacklisted — no further action needed
-	if _, ok := b.blacklist[ip]; ok {
-		b.mu.Unlock()
-		return false
+
+	e, ok := b.entries[ip]
+	now := time.Now()
+	if !ok {
+		e = &blistEntry{ts: now}
+		b.entries[ip] = e
+	} else {
+		e.ts = now // refresh
 	}
-	n, _ := b.strikecount[ip]
-	n++
-	b.strikecount[ip] = n
-	if n >= FAILSALLOWED {
-		b.blacklist[ip] = struct{}{}
-		count := len(b.blacklist)
+	e.strikes++
+
+	newlyBlacklisted := false
+	if e.strikes >= int(FAILSALLOWED) {
+		count := countBlacklisted(b.entries, b.whitelist)
 		b.mu.Unlock()
+		newlyBlacklisted = true
 		// emit outside the lock (the log callback may be slow)
 		c := cfg.load()
 		hl := fmt.Sprintf(c.Emit.Red+"%s"+c.Emit.Rst, ip)
-		now := time.Now().Format(time.DateTime)
-		c.Emit.E(fmt.Sprintf("(%s) %s blacklisted: too many errors; blacklist count now %d", now, hl, count))
-		return true
+		ts := now.Format(time.DateTime)
+		c.Emit.E(fmt.Sprintf("(%s) %s blacklisted: too many errors; blacklist count now %d", ts, hl, count))
+	} else {
+		b.mu.Unlock()
 	}
-	b.mu.Unlock()
-	return false
+	return newlyBlacklisted
 }
 
-var blist = newBlistStore(nil, nil) // re-initialised by SetConfig / IPBlacklistKeeper
+// sweep removes expired entries from the store. Both strike-count entries (that have
+// not yet reached FAILSALLOWED) and blacklisted entries expire after their respective
+// TTLs. Whitelisted IPs are never removed. The caller must NOT hold b.mu; sweep acquires
+// a write lock internally. Returns the number of entries evicted.
+func (b *blistStore) sweep(now time.Time) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 
-// refreshBlist populates blist from config at startup. Called automatically when
-// the user starts IPBlacklistKeeper (issue 3 fix).
+	strikeCutoff := now.Add(-blistStrikeTTL)
+	banCutoff := now.Add(-blistBlacklistTTL)
+	evicted := 0
+
+	for ip, e := range b.entries {
+		// skip whitelisted IPs — they stay forever
+		if _, w := b.whitelist[ip]; w {
+			continue
+		}
+		expireAt := strikeCutoff
+		if e.strikes >= int(FAILSALLOWED) {
+			expireAt = banCutoff // blacklisted entries live longer
+		}
+		if e.ts.Before(expireAt) {
+			delete(b.entries, ip)
+			evicted++
+		}
+	}
+	return evicted
+}
+
+// countBlacklisted returns the number of entries with FAILSALLOWED+ strikes.
+// The caller must hold b.mu (read lock is sufficient).
+func countBlacklisted(entries map[string]*blistEntry, whitelist map[string]struct{}) int {
+	n := 0
+	for ip, e := range entries {
+		if _, w := whitelist[ip]; w {
+			continue
+		}
+		if e.strikes >= int(FAILSALLOWED) {
+			n++
+		}
+	}
+	return n
+}
+
+// size returns the total number of tracked entries (for diagnostics).
+func (b *blistStore) size() int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return len(b.entries)
+}
+
+// blist is the package-level blacklist store. Initialised on first access; refreshed
+// by IPBlacklistKeeper from config. The sweep goroutine (re-audit 1 fix) prevents
+// unbounded memory growth by purging stale entries.
+var blist = newBlistStore(nil, nil)
+
+// refresh replaces the blacklist contents from config at startup. Called by
+// IPBlacklistKeeper (re-audit 3 fix). Existing strike counts and blacklisted
+// entries are cleared; whitelisted IPs are replaced entirely.
 func (b *blistStore) refresh(startBlack, alwaysWhite []string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.blacklist = make(map[string]struct{})
-	b.whitelist = make(map[string]struct{})
-	b.strikecount = make(map[string]int) // clear old strike counts!
+
+	now := time.Now()
+	b.entries = make(map[string]*blistEntry, len(startBlack))
+	for _, bl := range startBlack {
+		b.entries[bl] = &blistEntry{ts: now} // pre-seeded blacklisted IPs
+	}
+	b.whitelist = make(map[string]struct{}, len(alwaysWhite))
 	for _, w := range alwaysWhite {
 		b.whitelist[w] = struct{}{}
 	}
-	for _, bl := range startBlack {
-		b.blacklist[bl] = struct{}{}
+}
+
+// sweepLoop runs a periodic cleanup goroutine that removes expired entries.
+// It logs each sweep via the configured Emitter and stops when the provided context is cancelled.
+func (b *blistStore) sweepLoop(ctx context.Context) {
+	const sweepLog = "blist sweep: evicted %d stale entries; store now has %d entries"
+
+	ticker := time.NewTicker(blistSweepInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			evicted := b.sweep(time.Now())
+			if evicted > 0 {
+				c := cfg.load()
+				size := b.size()
+				c.Emit.E(fmt.Sprintf(sweepLog, evicted, size))
+			}
+		}
 	}
 }
 
@@ -190,19 +293,26 @@ func PoliceRequestAndResponseV5(nextechohandler echo.HandlerFunc) echo.HandlerFu
 		registerresult.code = status
 		sendStats(registerresult)
 
-		return nil
+		return err
 	}
 }
 
-// IPBlacklistKeeper initialises the concurrent blacklist store from the current config.
-// It must be called after SetConfig and before any requests are handled. The old API
-// required `go policeresponses.IPBlacklistKeeper()` as a long-running goroutine; that
-// is no longer necessary — the blacklist is now backed by sync.RWMutex maps (issue 7).
-// For backwards compatibility this function still accepts being called with `go`, but it
-// returns immediately after initialisation.
-func IPBlacklistKeeper() {
+// IPBlacklistKeeper initialises the blacklist store from config and starts a background
+// sweep goroutine that periodically removes expired entries (re-audit 1 fix).
+// The sweep loop stops when the returned cancel function is called.
+// For backwards compatibility this still accepts being called with `go`, but callers
+// should capture and honour the returned cancel:
+//
+//	cancel := policeresponses.IPBlacklistKeeper()
+//	// ... at shutdown:
+//	cancel()
+func IPBlacklistKeeper() context.CancelFunc {
 	c := cfg.load()
 	blist.refresh(c.StartBlack, c.AlwaysWhite)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go blist.sweepLoop(ctx)
+	return cancel
 }
 
 // ResponseStatsKeeper - log echo responses

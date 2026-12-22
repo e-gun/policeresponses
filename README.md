@@ -22,9 +22,11 @@ cfg.AlwaysWhite = []string{ "127.0.0.1", "10.10.10.10" }
 
 policeresponses.SetConfig(cfg)
 
-// IPBlacklistKeeper initialises the blacklist store from config.
-// It is no longer a long-running goroutine — just call it once.
-policeresponses.IPBlacklistKeeper()
+// IPBlacklistKeeper initialises the blacklist store and starts a background
+// sweep goroutine that periodically removes expired entries. The returned
+// cancel function should be called at shutdown to stop the sweep loop.
+cancelBlist := policeresponses.IPBlacklistKeeper()
+defer cancelBlist()
 
 // ResponseStatsKeeper is still a long-running background goroutine for logging.
 go policeresponses.ResponseStatsKeeper()

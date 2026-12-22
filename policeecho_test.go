@@ -1,6 +1,7 @@
 package policeresponses
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -232,9 +233,10 @@ func TestBlistStoreConcurrentReads(t *testing.T) {
 	// With RWMutex, thousands of concurrent blacklist checks must not block each other.
 	cfg := GetConfig()
 	blist.refresh(cfg.StartBlack, cfg.AlwaysWhite)
-	// Pre-populate a blacklisted IP
+	// Pre-populate a blacklisted IP (FAILSALLOWED strikes) and a whitelisted IP
 	blist.mu.Lock()
-	blist.blacklist["10.0.0.99"] = struct{}{}
+	now := time.Now()
+	blist.entries["10.0.0.99"] = &blistEntry{strikes: int(FAILSALLOWED), ts: now}
 	blist.whitelist["10.0.0.88"] = struct{}{}
 	blist.mu.Unlock()
 
@@ -273,8 +275,8 @@ func TestBlistStoreStrikeCounting(t *testing.T) {
 
 	// Verify refresh worked
 	blist.mu.RLock()
-	if len(blist.blacklist) != 0 || len(blist.strikecount) != 0 {
-		t.Logf("WARNING: blacklist has %d entries, strikecount has %d entries after refresh", len(blist.blacklist), len(blist.strikecount))
+	if len(blist.entries) != 0 || len(blist.whitelist) != 0 {
+		t.Logf("WARNING: entries has %d items, whitelist has %d after refresh", len(blist.entries), len(blist.whitelist))
 	}
 	blist.mu.RUnlock()
 
@@ -334,8 +336,172 @@ func TestBlistStoreConcurrentWrites(t *testing.T) {
 	// Verify all are blacklisted
 	blist.mu.RLock()
 	defer blist.mu.RUnlock()
-	if got := len(blist.blacklist); got != n {
-		t.Errorf("expected %d blacklisted IPs, got %d", n, got)
+	blacklisted := 0
+	for _, e := range blist.entries {
+		if e.strikes >= int(FAILSALLOWED) {
+			blacklisted++
+		}
+	}
+	if blacklisted != n {
+		t.Errorf("expected %d blacklisted IPs, got %d", n, blacklisted)
+	}
+}
+
+// --- Re-audit 1: TTL/sweep — memory leak fix ---
+
+func TestSweepEvictsExpiredStrikes(t *testing.T) {
+	blist.refresh(nil, nil)
+
+	ip := "192.0.2.1"
+	// Record 3 strikes (below FAILSALLOWED threshold)
+	for i := 0; i < 3; i++ {
+		blist.recordStrike(ip)
+	}
+
+	// Verify the entry exists and is NOT blacklisted
+	if blist.isBlacklisted(ip) {
+		t.Fatal("IP should not be blacklisted with only 3 strikes")
+	}
+	if blist.size() != 1 {
+		t.Fatalf("expected 1 entry, got %d", blist.size())
+	}
+
+	// Backdate the entry so it looks expired
+	blist.mu.Lock()
+	e := blist.entries[ip]
+	e.ts = time.Now().Add(-blistStrikeTTL - time.Minute)
+	blist.mu.Unlock()
+
+	// Sweep should evict the expired strike
+	evicted := blist.sweep(time.Now())
+	if evicted != 1 {
+		t.Errorf("expected 1 evicted entry, got %d", evicted)
+	}
+	if blist.size() != 0 {
+		t.Errorf("expected store to be empty after sweep, got size %d", blist.size())
+	}
+}
+
+func TestSweepKeepsBlacklistedEntriesLonger(t *testing.T) {
+	blist.refresh(nil, nil)
+
+	ip := "192.0.2.2"
+	// Record enough strikes to blacklist the IP
+	for i := 0; i < int(FAILSALLOWED); i++ {
+		blist.recordStrike(ip)
+	}
+	if !blist.isBlacklisted(ip) {
+		t.Fatal("IP should be blacklisted")
+	}
+
+	// Backdate to just beyond strike TTL but within blacklist TTL
+	blist.mu.Lock()
+	e := blist.entries[ip]
+	age := blistStrikeTTL + time.Minute
+	e.ts = time.Now().Add(-age)
+	blist.mu.Unlock()
+
+	// Sweep should NOT evict a blacklisted entry (blacklist TTL is longer)
+	evicted := blist.sweep(time.Now())
+	if evicted != 0 {
+		t.Errorf("expected 0 evicted entries, got %d", evicted)
+	}
+	if !blist.isBlacklisted(ip) {
+		t.Error("IP should still be blacklisted")
+	}
+}
+
+func TestSweepDoesNotRemoveWhitelistedEntries(t *testing.T) {
+	blist.refresh(nil, []string{"192.0.2.3"})
+
+	ip := "192.0.2.3"
+	// Manually inject an entry that would normally be evicted (strikes + expired timestamp).
+	// recordStrike would skip a whitelisted IP, so we bypass it directly.
+	blist.mu.Lock()
+	e := &blistEntry{
+		strikes: int(FAILSALLOWED),
+		ts:      time.Now().Add(-blistBlacklistTTL - time.Hour), // expired past all TTLs
+	}
+	blist.entries[ip] = e
+	blist.mu.Unlock()
+
+	// Sweep should never remove a whitelisted IP, even if its timestamp is ancient
+	evicted := blist.sweep(time.Now())
+	if evicted != 0 {
+		t.Errorf("expected 0 evicted entries (whitelisted), got %d", evicted)
+	}
+	blist.mu.RLock()
+	stillThere := blist.entries[ip] != nil
+	blist.mu.RUnlock()
+	if !stillThere {
+		t.Error("whitelisted IP should still be in the store after sweep")
+	}
+}
+
+func TestSweepLoopStopsOnCancel(t *testing.T) {
+	blist.refresh(nil, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+
+	go func() {
+		blist.sweepLoop(ctx)
+		close(done)
+	}()
+
+	cancel()
+	select {
+	case <-done:
+		// success: sweep goroutine exited after cancel
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("sweepLoop did not stop within 500ms after cancel")
+	}
+}
+
+func TestIPBlacklistKeeperReturnsCancel(t *testing.T) {
+	cancel := IPBlacklistKeeper()
+	if cancel == nil {
+		t.Fatal("IPBlacklistKeeper should return a non-nil cancel function")
+	}
+	cancel() // clean up the sweep goroutine
+}
+
+// --- Issue 2 fix: handler errors propagated through middleware ---
+
+func TestMiddlewareReturnsHandlerError(t *testing.T) {
+	e := echo.New()
+	req := httptest.NewRequest(http.MethodGet, "/test", nil)
+	rec := httptest.NewRecorder()
+	c := e.NewContext(req, rec)
+
+	testErr := fmt.Errorf("handler failed")
+	nextFn := func(nextCtx *echo.Context) error {
+		return testErr
+	}
+
+	handler := PoliceRequestAndResponseV5(nextFn)
+	err := handler(c)
+
+	if err != testErr {
+		t.Errorf("expected middleware to return handler error %v, got %v", testErr, err)
+	}
+}
+
+func TestMiddlewareReturnsNilForSuccess(t *testing.T) {
+	e := echo.New()
+	req := httptest.NewRequest(http.MethodGet, "/test", nil)
+	rec := httptest.NewRecorder()
+	c := e.NewContext(req, rec)
+
+	nextFn := func(nextCtx *echo.Context) error {
+		return nil // success
+	}
+
+	handler := PoliceRequestAndResponseV5(nextFn)
+	err := handler(c)
+
+	if err != nil {
+		t.Errorf("expected nil for successful handler, got %v", err)
 	}
 }
 
