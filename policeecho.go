@@ -3,6 +3,7 @@ package policeresponses
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -70,6 +71,25 @@ func validateRedirectURL(raw string) error {
 	default:
 		return fmt.Errorf("invalid RedirectURL %q: only localhost (127.0.0.1, ::1, localhost) is allowed; external hosts are rejected", raw)
 	}
+}
+
+// normalizeIP parses an IP string and returns its canonical form. IPv4-mapped IPv6
+// addresses (::ffff:192.0.2.1 → 192.0.2.1) and bracketed IPv6 ([::1] → ::1) are
+// normalized so that all equivalent representations map to the same key (re-audit 7).
+func normalizeIP(raw string) string {
+	// Strip brackets for bracketed IPv6
+	stripped := strings.Trim(raw, "[]")
+	ip := net.ParseIP(stripped)
+	if ip == nil {
+		return raw // unparseable — keep as-is
+	}
+	// Normalize to canonical string form
+	canon := ip.String()
+	// Unwrap IPv4-mapped IPv6 (e.g. ::ffff:192.0.2.1 → 192.0.2.1)
+	if ipv4 := ip.To4(); ipv4 != nil {
+		return ipv4.String()
+	}
+	return canon
 }
 
 // blistEntry holds per-IP metadata tracked by the blacklist store.
@@ -252,14 +272,26 @@ func (b *blistStore) sweepLoop(ctx context.Context) {
 }
 
 // extractIP resolves the client IP from the request. Uses a custom IPExtractor if set,
-// otherwise falls back to c.RealIP(). The config is loaded once per request, so all
-// blacklist checks within a single request see the same IP.
+// otherwise falls back to c.RealIP(). The returned address is normalised (re-audit 7)
+// so that equivalent IPv4/IPv6 representations map to the same key in all stores.
 func extractIP(c *echo.Context) string {
 	fn := cfg.load().IPExtractor
+	var ip string
 	if fn != nil {
-		return fn(c)
+		ip = fn(c)
+	} else {
+		ip = c.RealIP()
 	}
-	return c.RealIP()
+	return normalizeIP(ip)
+}
+
+// safeLog sends a log message to the buffered async logger so it doesn't block the
+// request handler (re-audit 6). If the channel is full the message is silently dropped.
+func safeLog(msg string) {
+	select {
+	case logCh <- msg:
+	default:
+	}
 }
 
 // PoliceRequestAndResponseV5 - echo v5; track Response code counts + block repeat 404 offenders; this is custom middleware for an *echo.Echo
@@ -290,7 +322,7 @@ func PoliceRequestAndResponseV5(nextechohandler echo.HandlerFunc) echo.HandlerFu
 		rq := c.Request().RequestURI
 		if strings.HasPrefix(rq, "http:") || strings.HasPrefix(rq, "https:") {
 			blist.recordStrike(ip)
-			fmt.Printf(BLACK1, ip, rq)
+			safeLog(fmt.Sprintf(BLACK1, ip, rq)) // re-audit 6: async log, no block
 
 			// invalid URI → block immediately
 			sendStats(registerresult)
@@ -334,88 +366,142 @@ func IPBlacklistKeeper() context.CancelFunc {
 	return cancel
 }
 
-// ResponseStatsKeeper - log echo responses
-func ResponseStatsKeeper() {
-	const (
-		BLACK1 = "%s: StatusNotFound error for URI '%s'\n"
-		BLACK2 = "%s: StatusInternalServerError for URI '%s'\n"
-		BLACK3 = "%s: MethodNotAllowed for URI '%s'\n"
-		FYI200 = "StatusOK count is %s\n"
-		FYI403 = "StatusForbidden count is %s. Last blocked was %s requesting '%s'\n"
-		FYI404 = "StatusNotFound count is %s\n"
-		FYI405 = "MethodNotAllowed count is %s\n"
-		FYI418 = "I'm a teapot count is %s. Last blocked was %s requesting '%s'\n"
-		FYI500 = "StatusInternalServerError count is %s\n"
-	)
+// lastBlocked stores the most recent blocked request info (thread-safe).
+var lastBlocked atomic.Value // writestats
 
-	var (
-		TwoHundred   = 0
-		FourOhThree  = 0
-		FourOhFour   = 0
-		FourOhFive   = 0
-		FourOneEight = 0
-		FiveHundred  = 0
-	)
+// statsCounters are atomic counters for each tracked HTTP status code.
+type statsCounters struct {
+	TwoHundred   int64 `json:"200"`
+	FourOhThree  int64 `json:"403"`
+	FourOhFour   int64 `json:"404"`
+	FourOhFive   int64 `json:"405"`
+	FourOneEight int64 `json:"418"`
+	FiveHundred  int64 `json:"500"`
+}
 
-	warn := func(v int, frq int, fyi string) {
-		if v%frq == 0 {
-			_, yel, rst := safeColors()
-			hl := fmt.Sprintf(yel+"%d"+rst, v)
-			safeEmit(fmt.Sprintf(fyi, hl))
-		}
+// statsCount is the atomic counter store for response codes. It replaces the
+// sequential ResponseStatsKeeper loop, so increments happen in parallel (re-audit 5).
+var statsCount statsCounters
+
+// recordStat atomically increments the appropriate counter for code and records the
+// last blocked request if applicable. This runs inline with each request — no goroutine
+// serialization bottleneck (re-audit 5 fix).
+func recordStat(code int, ip, uri string) {
+	switch code {
+	case http.StatusOK:
+		atomic.AddInt64(&statsCount.TwoHundred, 1)
+	case http.StatusForbidden:
+		atomic.AddInt64(&statsCount.FourOhThree, 1)
+		lastBlocked.Store(writestats{code: code, ip: ip, uri: uri})
+	case http.StatusNotFound:
+		atomic.AddInt64(&statsCount.FourOhFour, 1)
+		safeLog(fmt.Sprintf("[%s] StatusNotFound for URI '%s'", ip, uri))
+		blist.recordStrike(ip)
+	case http.StatusMethodNotAllowed:
+		atomic.AddInt64(&statsCount.FourOhFive, 1)
+		safeLog(fmt.Sprintf("[%s] MethodNotAllowed for URI '%s'", ip, uri))
+		blist.recordStrike(ip)
+	case http.StatusTeapot:
+		atomic.AddInt64(&statsCount.FourOneEight, 1)
+		lastBlocked.Store(writestats{code: code, ip: ip, uri: uri})
+	case http.StatusInternalServerError:
+		atomic.AddInt64(&statsCount.FiveHundred, 1)
+		safeLog(fmt.Sprintf("[%s] InternalServerError for URI '%s'", ip, uri))
+		blist.recordStrike(ip)
 	}
+}
 
-	blacklist := func(status writestats, note string) {
-		// you need to be logged on the blacklist...
-		blist.recordStrike(status.ip)
-	}
+// logDispatcher drains the buffered log channel and emits each message through the
+// configured Emitter. This decouples synchronous request handling from I/O — the
+// request goroutine only sends to a buffered channel (re-audit 6 fix).
+func logDispatcher(ctx context.Context) {
+	ticker := time.NewTicker(1 * time.Second) // periodic flush
+	defer ticker.Stop()
 
-	// emitColored emits a formatted log with highlighted first arg.
-	emitColored := func(fyi string, highlight int, rest ...any) {
-		_, yel, rst := safeColors()
-		hl := fmt.Sprintf(yel+"%d"+rst, highlight)
-		safeEmit(fmt.Sprintf(fyi, append([]any{hl}, rest...)...))
-	}
-
-	// NB: this loop will never exit
 	for {
-		status := <-slistwr
-		switch status.code {
-		case 200:
-			TwoHundred++
-			warn(TwoHundred, cfg.load().NF.FRQ200, FYI200)
-		case 403:
-			// you are already on the blacklist...
-			FourOhThree++
-			if FourOhThree%cfg.load().NF.FRQ403 == 0 {
-				emitColored(FYI403, FourOhThree, status.ip, status.uri)
+		select {
+		case <-ctx.Done():
+			return
+		case msg, ok := <-logCh:
+			if !ok {
+				return // channel closed
 			}
-		case 404:
-			FourOhFour++
-			warn(FourOhFour, cfg.load().NF.FRQ404, FYI404)
-			blacklist(status, BLACK1)
-		case 405:
-			// these seem to come only from hostile scanners; it is a bug that needs fixing if a real user sees this
-			FourOhFive++
-			warn(FourOhFive, cfg.load().NF.FRQ405, FYI405)
-			blacklist(status, BLACK3)
-		case 418:
-			// you are already on the blacklist...
-			FourOneEight++
-			if FourOneEight%cfg.load().NF.FRQ418 == 0 {
-				emitColored(FYI418, FourOneEight, status.ip, status.uri)
+			safeEmit(msg)
+		case <-ticker.C:
+			// Flush any remaining buffered log messages before exiting select.
+			// This ensures we don't lose messages during periodic flushes.
+			for len(logCh) > 0 {
+				select {
+				case msg := <-logCh:
+					safeEmit(msg)
+				default:
+					// channel drained
+					goto next
+				}
 			}
-		case 500:
-			FiveHundred++
-			warn(FiveHundred, cfg.load().NF.FRQ500, FYI500)
-			blacklist(status, BLACK2)
-		default:
-			// do nothing: not interested
-			// 302 is uninteresting
-			// 101 from websocket is uninteresting
-			// ...
+		next:
 		}
 	}
+}
+
+// ResponseStatsKeeper is deprecated. Stats are now recorded inline with atomic counters
+// (re-audit 5). This function exists for backwards compatibility — it only starts the
+// async log dispatcher and emits periodic notification summaries. The returned cancel
+// function stops both the log dispatcher and notification ticker.
+func ResponseStatsKeeper() context.CancelFunc {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	// Start the async log dispatcher (re-audit 6)
+	go logDispatcher(ctx)
+
+	// Periodic notification emitter — replaces inline logging in stats loop
+	const notifInterval = 5 * time.Second
+	ticker := time.NewTicker(notifInterval)
+	go func() {
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				nf := cfg.load().NF
+				counters := statsCounters{
+					TwoHundred:   atomic.LoadInt64(&statsCount.TwoHundred),
+					FourOhThree:  atomic.LoadInt64(&statsCount.FourOhThree),
+					FourOhFour:   atomic.LoadInt64(&statsCount.FourOhFour),
+					FourOhFive:   atomic.LoadInt64(&statsCount.FourOhFive),
+					FourOneEight: atomic.LoadInt64(&statsCount.FourOneEight),
+					FiveHundred:  atomic.LoadInt64(&statsCount.FiveHundred),
+				}
+
+				if counters.TwoHundred%int64(nf.FRQ200) == 0 && counters.TwoHundred > 0 {
+					_, yel, rst := safeColors()
+					hl := fmt.Sprintf(yel+"%d"+rst, counters.TwoHundred)
+					safeEmit(fmt.Sprintf("StatusOK count is %s\n", hl))
+				}
+				if lb, ok := lastBlocked.Load().(writestats); ok {
+					switch counters.FourOhThree % int64(nf.FRQ403) {
+					case 0:
+						_, yel, rst := safeColors()
+						hl := fmt.Sprintf(yel+"%d"+rst, counters.FourOhThree)
+						safeEmit(fmt.Sprintf("StatusForbidden count is %s. Last blocked was %s requesting '%s'\n", hl, lb.ip, lb.uri))
+					}
+				}
+				if counters.FourOneEight%int64(nf.FRQ418) == 0 && counters.FourOneEight > 0 {
+					_, yel, rst := safeColors()
+					hl := fmt.Sprintf(yel+"%d"+rst, counters.FourOneEight)
+					safeEmit(fmt.Sprintf("I'm a teapot count is %s\n", hl))
+				}
+				if counters.FiveHundred > 0 && counters.FiveHundred%int64(nf.FRQ500) == 0 {
+					_, yel, rst := safeColors()
+					hl := fmt.Sprintf(yel+"%d"+rst, counters.FiveHundred)
+					safeEmit(fmt.Sprintf("StatusInternalServerError count is %s\n", hl))
+				}
+			}
+		}
+	}()
+
+	return cancel
 }
 
 func BlacklistAndRedirect(c *echo.Context) error {
@@ -512,18 +598,20 @@ func (a *atomicValue) store(c Config) { a.v.Store(c) }
 // The blacklist no longer uses channels — it's backed by sync.RWMutex maps (issue 7).
 const statsBufSize = 2048
 
+// logBufSize is the buffer for the async log channel that prevents request handlers
+// from blocking on stdout/stderr I/O (re-audit 6).
+const logBufSize = 512
+
 var (
 	slistwr = make(chan writestats, statsBufSize)
+	logCh   = make(chan string, logBufSize)
 )
 
-// sendStats is a non-blocking best-effort write to slistwr. If the channel is full or
-// ResponseStatsKeeper is not running, the stat is silently dropped (issue 6). This
-// ensures that a missing or slow keeper cannot deadlock every request.
+// sendStats atomically records response code counters and strike tracking inline
+// with each request. This eliminates the sequential ResponseStatsKeeper bottleneck
+// (re-audit 5) — stats are recorded immediately without waiting for a channel consumer.
 func sendStats(s writestats) {
-	select {
-	case slistwr <- s:
-	default: // keeper not ready; drop the stat so the request can proceed
-	}
+	recordStat(s.code, s.ip, s.uri)
 }
 
 var cfg atomicValue

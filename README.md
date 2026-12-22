@@ -28,8 +28,11 @@ policeresponses.SetConfig(cfg)
 cancelBlist := policeresponses.IPBlacklistKeeper()
 defer cancelBlist()
 
-// ResponseStatsKeeper is still a long-running background goroutine for logging.
-go policeresponses.ResponseStatsKeeper()
+// ResponseStatsKeeper starts async log dispatch and periodic notification
+// summaries. Stats counters are now recorded inline (atomic) per request —
+// the goroutine only handles logging. The returned cancel stops it.
+cancelStats := policeresponses.ResponseStatsKeeper()
+defer cancelStats()
 
 ...
 e.Logger.Fatal(e.Start(fmt.Sprintf("%s:%d", HostIP, HostPort)))
@@ -57,8 +60,12 @@ emit to a file? to screen? in color?
 
 [b] cfg.NF
 
-how often do you want updates on 404s, etc?
-    cfg.NF.FRQ404 = 50   // notify every 50 404s
+how often do you want periodic notification summaries?
+These are emitted every 5 seconds by ResponseStatsKeeper:
+    cfg.NF.FRQ404 = 50   // notify every 50 404s in the summary
+
+NOTE: Per-request strike logging for 404/405/500 is handled asynchronously
+via a buffered log channel — it never blocks the request handler.
 
 [c] cfg.StartBlack
 

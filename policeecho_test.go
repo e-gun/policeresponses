@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -563,7 +564,7 @@ func TestBlacklistAndSendErrorNoSleep(t *testing.T) {
 // --- Issue 6: Non-blocking stats channel fallback ---
 
 func TestStatsSendNoDeadlock(t *testing.T) {
-	// When ResponseStatsKeeper is NOT running, sendStats must return immediately.
+	// sendStats now uses atomic counters (re-audit 5) — it never blocks, ever.
 	done := make(chan struct{})
 	go func() {
 		for i := 0; i < 100; i++ {
@@ -574,8 +575,90 @@ func TestStatsSendNoDeadlock(t *testing.T) {
 
 	select {
 	case <-done:
-		// success: no deadlock
+		// success: non-blocking
 	case <-time.After(200 * time.Millisecond):
-		t.Fatal("sendStats blocked for >200ms — non-blocking fallback not working")
+		t.Fatal("sendStats blocked for >200ms — should be instant (atomic counters)")
 	}
+}
+
+func TestSafeLogDoesNotBlock(t *testing.T) {
+	// safeLog writes to a buffered channel and must not block the request handler.
+	done := make(chan struct{})
+	go func() {
+		for i := 0; i < logBufSize+100; i++ { // exceed buffer size
+			safeLog(fmt.Sprintf("log line %d", i))
+		}
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		// success: non-blocking even when buffer is full
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("safeLog blocked for >200ms — should drop excess (re-audit 6)")
+	}
+}
+
+func TestNormalizeIPCanonicalizesIPv6(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"::1", "::1"},                   // canonical IPv6 loopback
+		{"0:0:0:0:0:0:0:1", "::1"},       // verbose form → compact
+		{"[::1]", "::1"},                 // bracketed → unbracketed
+		{"192.0.2.1", "192.0.2.1"},       // IPv4 unchanged
+		{"fe80::1%eth0", "fe80::1%eth0"}, // link-local with zone (unparseable → kept as-is)
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			got := normalizeIP(tt.input)
+			if got != tt.want {
+				t.Errorf("normalizeIP(%q) = %q, want %q", tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestNormalizeIPSplitsIPv4Mapped(t *testing.T) {
+	// IPv4-mapped IPv6 should normalize to plain IPv4
+	got := normalizeIP("::ffff:192.0.2.1")
+	if got != "192.0.2.1" {
+		t.Errorf("normalizeIP(\"::ffff:192.0.2.1\") = %q, want \"192.0.2.1\"", got)
+	}
+}
+
+func TestRecordStatIncrementsCounters(t *testing.T) {
+	// Reset counters for a clean test
+	atomic.StoreInt64(&statsCount.FourOhFour, 0)
+
+	recordStat(http.StatusNotFound, "1.2.3.4", "/bad")
+	if got := atomic.LoadInt64(&statsCount.FourOhFour); got != 1 {
+		t.Errorf("expected 1 404 count, got %d", got)
+	}
+
+	// Multiple calls should accumulate atomically (re-audit 5: no serialization)
+	var wg sync.WaitGroup
+	n := 100
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			recordStat(http.StatusNotFound, "1.2.3.4", "/bad")
+		}()
+	}
+	wg.Wait()
+
+	if got := atomic.LoadInt64(&statsCount.FourOhFour); got != int64(n+1) {
+		t.Errorf("expected %d 404 counts, got %d", n+1, got)
+	}
+}
+
+func TestResponseStatsKeeperReturnsCancel(t *testing.T) {
+	cancel := ResponseStatsKeeper()
+	if cancel == nil {
+		t.Fatal("ResponseStatsKeeper should return a non-nil cancel function")
+	}
+	cancel() // clean up the log dispatcher and notification ticker
 }
